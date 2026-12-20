@@ -63,13 +63,26 @@ This proves the pipeline end to end (live tokenizer → multi-layer readout
 → head → dev evaluation) on Qwen4-35B. It is not comparable to the
 85.71% shipped result, which used ~23.7k training items on Qwen3.8.
 
-## Multimodal (phase 2, not done)
+## Multimodal (done as pipeline; audio encoder-limited)
 
-The `latent_ids` path is text-only. Images enter through the messages
-path (vision via `strata-vision`/mmproj) and audio through the
-qwen2.5-omni-3b encoder; the decision prompt builder would need to embed
-those modalities and place spans over them. The GPU0+GPU1 configuration
-above already enables both encoders on GPU1.
+`jev/mm.py` + `jev/mm_extract.py` extract the same span/layer/pool
+shard format through the `/v1/latent` messages path, using a two-step
+span reconstruction (step 1: taps only, recover the media expansion
+length from `prompt_tokens`; step 2: expanded `latent_spans`).
+
+- **Image**: works. Synthetic PIL cards (word/shape/count, verifiable
+  gold): dev 25/25, test 15/15 - a pipeline proof only; the cards are
+  trivially separable.
+- **Audio**: the pipeline works after a one-line server fix
+  (`_latent` must call `openai_to_messages(req, audio=True)`; without
+  it, audio parts are silently dropped). But the AuT speech encoder
+  does not perceive pure tones (generation answers "High" for a 220 Hz
+  tone too), and tone-based readouts are ~identical across pitches, so
+  tone decision accuracy is encoder-limited, not a readout bug. Real
+  speech decision data is needed to validate the audio head.
+
+Audio spans use the expanded media span in the first ("question") slot
+of the Head layout; option and decision slots are unchanged.
 
 ## Speed
 
