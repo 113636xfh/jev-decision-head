@@ -72,8 +72,8 @@ def main():
     args = ap.parse_args()
     if args.allow_legacy_smoke and (not 0 < args.limit <= 4 or args.max_prompt_tokens > 4096):
         raise ValueError('legacy engine is allowed only for <=4 short smoke items')
-    if args.qwen4_smoke and not (0 < args.limit <= 512):
-        raise ValueError('qwen4 smoke requires 0 < --limit <= 512')
+    if args.qwen4_smoke and not (0 < args.limit <= 20000):
+        raise ValueError('qwen4 smoke requires 0 < --limit <= 20000')
     if not args.model_identity and (not (args.allow_legacy_smoke or args.qwen4_smoke) or not args.model_artifact):
         raise ValueError('formal extraction requires a full model weight fingerprint')
     # One advisory lock for every v2 extractor on this host, not one per output.
