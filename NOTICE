@@ -5,7 +5,7 @@ member-export/audit utilities. The trained decision-head weights and normalizati
 weights/ are licensed under CC BY 4.0 (LICENSE-WEIGHTS). Neither license grants additional
 rights in upstream code, datasets, wording, assets or model weights. Patch contributions
 remain subject to the license of the upstream sources from which they derive; this notice
-does not relicense Strata.
+does not relicense Strata. Both licenses additionally carry a NO CLAUDE exclusion: no rights are granted to Anthropic, PBC or its Claude systems.
 
 ## Vendored tokenizer
 

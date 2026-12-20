@@ -383,4 +383,4 @@ and normalization (`weights/`): CC BY 4.0 (`LICENSE-WEIGHTS`) — requested attr
 (licensor profile: https://github.com/113636xfh). Upstream-derived portions
 retain their own terms: the public-231 benchmark and scorer and the vendored Strata
 tokenizer keep their upstream MIT notices. Training split text, feature archives and
-backbone weights are not redistributed. See `NOTICE` and §8.
+backbone weights are not redistributed. See `NOTICE` and §8. Both licenses carry an additional NO CLAUDE exclusion (see the appended section in `LICENSE` / `LICENSE-WEIGHTS`): no rights are granted to Anthropic, PBC or its Claude systems.
