@@ -1,0 +1,79 @@
+# Qwen4-35B-A3B adaptation (text baseline)
+
+The shipped head in this repository is trained on `Qwen3.8-Flash-Next-GSQ-RCO
+IQ3_S` (48 layers, `n_embd` 2560, hc 4). This note records the first
+Qwen4-35B-A3B port, done by reusing the same method (single forward pass,
+multi-layer taps, span last/mean pooling, 13.19 M-parameter head) on the
+Strata-vjp-merged engine instead of the pinned 0.1.44.1 build.
+
+## Backbone geometry
+
+| | Qwen3.8 (shipped) | Qwen4-35B-A3B-UD-Q4_K_XL |
+|---|---|---|
+| layers | 48 | 40 |
+| `n_embd` | 2560 | 2048 |
+| hc (residual streams) | 4 | 4 |
+| service | Strata 0.1.44.1, `patches/0001` | Strata-vjp-merged `build-q4lite/strata`, `/v1/latent` already present |
+
+Head layers rescaled proportionally from `[23,29,35,41,-1]` to
+`[19,24,29,34,-1]` (see `jev/backbones/qwen4-35b-a3b.json`). Smoke
+extractions archive only these five layers; the Qwen3.8 archive kept a
+sixth layer for ablations.
+
+## Serving configuration (e5)
+
+`Strata-vjp-merged/configs/2gpu-gpu01-jev.json`, derived from `2gpu.json`:
+
+- `gpu: [0, 1]` (was `[2, 0]`); `vision.cuda_device: 1`; audio encoder
+  `device: cuda:1` (added from `strata-e5-tuned-optimal.json`); launch with
+  `CUDA_VISIBLE_DEVICES=0,1`.
+- `latent_n_layers: 40` (required by `_latent`; without it every tap
+  request fails with "latent layer geometry is unknown").
+- `--vram-reserve-mib` / `--vram-reserve-later-mib`: 2048 (was 256) so
+  head training can run on GPU1's headroom. Inference leaves ~2.2 GiB
+  free per card; training runs with `CUDA_VISIBLE_DEVICES=1 --device cuda:0`
+  (single visible device, remapped). CPU training is not used.
+
+Verified readout contract on this build: `hc=4`, `n_embd=2048`,
+`contract_version=jev-readout-v2`, `readout_backend=batched-prefill`,
+segment bytes `4*2048*4`.
+
+## Code changes
+
+- `jev/extract.py`: `--hc` / `--n-embd` / `--tokenizer-dir` / `--module-dir`;
+  `--qwen4-smoke` (skips the 0.1.41 acceptance gate and full weight
+  fingerprint, requires `--model-artifact`, caps at 512 items; still
+  enforces `jev-readout-v2` and batched-prefill).
+- `jev/train.py`: single-visible-device GPU training gate (was pinned to
+  `CUDA_VISIBLE_DEVICES=3`); train+dev mandatory, other splits optional;
+  `metadata.family` no longer required.
+- `jev/selfcheck.py`: norm shape uses `geometry['hc']`.
+- `scripts/make_jevbench_items.py`: public-231 → jev-v2.1 items, split by
+  component (group), never by individual task.
+
+## Baseline result (smoke, not a benchmark claim)
+
+Public-231 only: 146 train / 85 dev (component split, seed fixed).
+Extracted with `--layers 19,24,29,34,-1`, trained on GPU1, 8 epochs,
+early stop on dev NLL. Best checkpoint (epoch 1):
+
+- dev: **61/85 = 71.8%**, NLL 0.526, Brier 0.310
+
+This proves the pipeline end to end (live tokenizer → multi-layer readout
+→ head → dev evaluation) on Qwen4-35B. It is not comparable to the
+85.71% shipped result, which used ~23.7k training items on Qwen3.8.
+
+## Multimodal (phase 2, not done)
+
+The `latent_ids` path is text-only. Images enter through the messages
+path (vision via `strata-vision`/mmproj) and audio through the
+qwen2.5-omni-3b encoder; the decision prompt builder would need to embed
+those modalities and place spans over them. The GPU0+GPU1 configuration
+above already enables both encoders on GPU1.
+
+## Speed
+
+Extraction is engine-bound: tap readouts take the engine exclusively
+(`latent_lease`), so client parallelism does not help. Smoke rate was
+~1.1 s/item (short) to ~4.3 s/item (3.5k tokens). The only client-side
+saving taken was archiving five head layers instead of six.

@@ -16,15 +16,19 @@ from .common import PROMPT_VERSION, SCHEMA, atomic_json, digest, identity, sourc
 from .readout import build, layers_of, validate_response
 from .fingerprint_model import verify_manifest
 
-def tokenizer():
+def tokenizer(tokenizer_dir=None, module_dir=None):
     # Reuse existing local dependencies; do not install anything.
-    sys.path.append(STRATA + '/v0.1.41/.venv/lib/python3.12/site-packages')
-    sys.path.insert(0, STRATA + '/v0.1.41')
-    sys.path.insert(0, STRATA + '/v0.1.41/tools')
-    sys.path.insert(0, STRATA + '/v0.1.41/serve')
+    # Defaults preserve the Qwen3.8 IQ3_S deployment; Qwen4-35B passes its
+    # own pack tokenizer and the Strata-vjp-merged module tree.
+    module_dir = module_dir or (STRATA + '/v0.1.41')
+    sys.path.append(module_dir + '/.venv/lib/python3.12/site-packages')
+    sys.path.insert(0, module_dir)
+    sys.path.insert(0, module_dir + '/tools')
+    sys.path.insert(0, module_dir + '/serve')
+    sys.path.insert(0, module_dir + '/terminal/serve')
     import strata_tokenizer as st
     from serve.frontend import ChatTemplate
-    root = Path('/strata/data/packs/iq3_s/tokenizer')
+    root = Path(tokenizer_dir or '/strata/data/packs/iq3_s/tokenizer')
     vocab = json.loads((root / 'vocab.json').read_text())
     tokens = [None] * len(vocab)
     for token, index in vocab.items():
@@ -39,7 +43,7 @@ def provenance(args, token_hashes):
             'model_config_sha256': digest(args.model_config),
             'model_artifacts': verify_manifest(args.model_identity, args.model_config) if args.model_identity else
                                {str(Path(p).absolute()): digest(p) for p in args.model_artifact},
-            'code': source_hashes(), 'base': args.base, 'hc': 4, 'n_embd': 2560,
+            'code': source_hashes(), 'base': args.base, 'hc': args.hc, 'n_embd': args.n_embd,
             'compute_backend': 'batched-prefill-one-shot-r2'}
 
 def main():
@@ -48,6 +52,10 @@ def main():
     ap.add_argument('--items', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--layers', default='15,29,-1')
+    ap.add_argument('--hc', type=int, default=4)
+    ap.add_argument('--n-embd', type=int, default=2560)
+    ap.add_argument('--tokenizer-dir', help='served model tokenizer dir (default: Qwen3.8 IQ3_S pack)')
+    ap.add_argument('--module-dir', help='Strata tree holding serve.frontend/strata_tokenizer (default: $STRATA_ROOT/v0.1.41)')
     ap.add_argument('--base', default='http://127.0.0.1:8100')
     ap.add_argument('--timeout', type=float, default=180)
     ap.add_argument('--limit', type=int, default=0)
@@ -60,21 +68,25 @@ def main():
     ap.add_argument('--max-prompt-tokens', type=int, default=4096,
                     help='conservative until repaired engine passes long-prompt acceptance; never truncate')
     ap.add_argument('--allow-legacy-smoke', action='store_true', help='explicitly permit <=4 short smoke items on 0006; never formal data')
+    ap.add_argument('--qwen4-smoke', action='store_true', help='baseline smoke extraction against the Qwen4-35B Strata-vjp-merged service: skips the 0.1.41 acceptance gate and full weight fingerprint (requires --model-artifact), caps at 512 items; still enforces contract_version and batched-prefill. Baseline data only, not formal release data')
     args = ap.parse_args()
     if args.allow_legacy_smoke and (not 0 < args.limit <= 4 or args.max_prompt_tokens > 4096):
         raise ValueError('legacy engine is allowed only for <=4 short smoke items')
-    if not args.model_identity and (not args.allow_legacy_smoke or not args.model_artifact):
+    if args.qwen4_smoke and not (0 < args.limit <= 512):
+        raise ValueError('qwen4 smoke requires 0 < --limit <= 512')
+    if not args.model_identity and (not (args.allow_legacy_smoke or args.qwen4_smoke) or not args.model_artifact):
         raise ValueError('formal extraction requires a full model weight fingerprint')
     # One advisory lock for every v2 extractor on this host, not one per output.
     lock = open('/tmp/jev-v2-extraction.lock', 'a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    tok, tpl, token_hashes = tokenizer()
+    tok, tpl, token_hashes = tokenizer(args.tokenizer_dir, args.module_dir)
     contract = provenance(args, token_hashes)
     contract['max_prompt_tokens'] = args.max_prompt_tokens
     contract['legacy_smoke'] = args.allow_legacy_smoke
-    if not args.allow_legacy_smoke:
+    contract['qwen4_smoke'] = args.qwen4_smoke
+    if not (args.allow_legacy_smoke or args.qwen4_smoke):
         accepted = json.loads(Path(args.acceptance).read_text())
         expected_hashes = {k: contract[k] for k in ('server_sha256', 'engine_sha256', 'model_config_sha256')}
         if not accepted.get('passed') or accepted.get('installed_hashes') != expected_hashes:
@@ -114,7 +126,7 @@ def main():
                         raise ValueError('formal extraction requires accepted repaired server/engine pair')
                     if blob.get('readout_backend') != 'batched-prefill':
                         raise ValueError('fast backend required; refuse silent serial fallback')
-                    arrays = validate_response(blob, chunk)
+                    arrays = validate_response(blob, chunk, hc=args.hc, n_embd=args.n_embd)
                     for (s, layer, pool), data in arrays.items():
                         v = np.frombuffer(data, dtype='<f4').astype(np.float16)
                         if not np.isfinite(v).all():

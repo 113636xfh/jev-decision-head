@@ -1,0 +1,16 @@
+{
+  "backbone": "Qwen4-35B-A3B-UD-Q4_K_XL",
+  "engine": "Strata-vjp-merged (build-q4lite), terminal/serve/server.py",
+  "service_config": "Strata-vjp-merged/configs/2gpu-gpu01-jev.json (derived from 2gpu.json: gpu [0,1], vision cuda_device 1, audio device cuda:1, latent_n_layers 40)",
+  "geometry": {"n_layers": 40, "hc": 4, "n_embd": 2048},
+  "layers_archive": [19, 24, 29, 34, -1],
+  "layers_head": [19, 24, 29, 34, -1],
+  "archive_note": "Smoke extractions archive only the 5 head layers (the Qwen3.8 archive kept a 6th for ablations); train.collect only needs the head layers."
+  "layer_rationale": "Proportional rescaling of the Qwen3.8-Flash-Next (48 layers) archive [15,23,29,35,41,-1] / head [23,29,35,41,-1] to 40 layers: 15/48->12, 23/48->19, 29/48->24, 35/48->29, 41/48->34.",
+  "pools": ["span_last", "span_mean"],
+  "prompt_version": "lossless-state-final-assistant-token-v2",
+  "tokenizer_dir": "/strata/data/qwen4-35b-xl/pack-trunk40/tokenizer",
+  "module_dir": "/home/xfh/strata/Strata-vjp-merged/terminal",
+  "extract": "python -m jev.extract --layers 19,24,29,34,-1 --hc 4 --n-embd 2048 --tokenizer-dir <tokenizer_dir> --module-dir <module_dir>",
+  "multimodal": "Phase 2 only. /v1/latent latent_ids path is text-only; images/audio enter through the messages path (vision via strata-vision/mmproj, audio via the qwen2.5-omni-3b encoder), not yet wired into the decision prompt builder."
+}

@@ -59,7 +59,7 @@ def main():
          'mu/sd %s = pools x layers x (hc*n_embd)' % (tuple(mu.shape),))
 
     k = 3
-    raw = np.zeros((1, k + 2, 2, len(geometry['layers']), 4 * 2560), np.float16)
+    raw = np.zeros((1, k + 2, 2, len(geometry['layers']), geometry['hc'] * geometry['n_embd']), np.float16)
     raw[:] = np.float16(0.01)
     from .gpu_data import normalize_gpu
     with torch.inference_mode():

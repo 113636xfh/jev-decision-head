@@ -23,6 +23,8 @@ def collect(paths, layers):
             raise ValueError('legacy extraction contract')
         if manifest.get('legacy_smoke'):
             raise ValueError('legacy smoke vectors cannot enter formal training')
+        if manifest.get('qwen4_smoke') and any(c.get('qwen4_smoke') != manifest.get('qwen4_smoke') for c in contracts):
+            raise ValueError('mixed qwen4-smoke and formal extraction contracts')
         if not set(layers).issubset(manifest['layers']):
             raise ValueError('requested layer not extracted')
         comparable = {k: manifest[k] for k in ('prompt_version', 'layers', 'pools', 'tokenizer', 'server_sha256', 'engine_sha256', 'model_config_sha256', 'model_artifacts', 'hc', 'n_embd', 'compute_backend')}
@@ -120,7 +122,7 @@ def evaluate(head, records, layers, norm, device, batch_size):
             brier += float(bs.sum())
             for i, rec in enumerate(rows):
                 item = rec['item']
-                family = str(item['metadata'].get('family', '?'))
+                family = str((item.get('metadata') or {}).get('family', '?'))
                 ok = int(pred[i]) == int(gold[i])
                 families[family][0] += int(ok)
                 families[family][1] += 1
@@ -149,8 +151,13 @@ def main():
     ap.add_argument('--device', default='cuda:0')
     ap.add_argument('--train-subset', help='prepared train-N.jsonl; keeps complete original components')
     args = ap.parse_args()
-    if args.device.startswith('cuda') and os.environ.get('CUDA_VISIBLE_DEVICES') != '3':
-        raise ValueError('CUDA_VISIBLE_DEVICES must be exactly 3')
+    if args.device.startswith('cuda'):
+        visible = os.environ.get('CUDA_VISIBLE_DEVICES', '').strip()
+        # Exactly one visible device: train on the reserved headroom of an
+        # inference GPU (e.g. CUDA_VISIBLE_DEVICES=1 -> cuda:0), never on the
+        # inference device set itself.
+        if not visible or ',' in visible:
+            raise ValueError('CUDA_VISIBLE_DEVICES must name exactly one device for GPU training')
     if min(args.batch, args.epochs, args.patience) < 1 or args.lr <= 0 or args.brier < 0:
         raise ValueError('invalid training schedule')
     out = Path(args.out)
@@ -173,8 +180,11 @@ def main():
         if any(r['item']['component'] in selected_components and r['item']['uid'] not in subset for r in splits['train']):
             raise ValueError('subset splits an original group')
         splits['train'] = selected
-    if any(not splits[s] for s in ('train', 'dev', 'test')):
-        raise ValueError('independent train/dev/test are required')
+    # train+dev are mandatory; test/ood/calibration are evaluated only when
+    # present (smoke baselines may extract train+dev only). Formal runs use
+    # all five splits.
+    if any(not splits[s] for s in ('train', 'dev')):
+        raise ValueError('independent train/dev are required')
     out.mkdir(parents=True)
     manifest = {'schema': SCHEMA, 'args': vars(args), 'extraction': contract, 'code': source_hashes(),
                 'shards': {r['item']['uid']: r['npz_sha256'] for r in records},
