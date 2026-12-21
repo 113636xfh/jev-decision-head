@@ -99,6 +99,13 @@ with the fix, the same head scores dev 8/10 and test 12/12. The
 readout was never audio-blind; the latent path was dropping the
 audio. Small pilot (n=10/12), teacher-labelled transcripts.
 
+Large-scale follow-up (transcript5000 ground-truth manifests,
+1000 train / 105 dev / 95 test, 4 options, same-language
+length-matched distractors): dev 98.1% (NLL 0.039), test 95/95
+(100%, NLL 0.002). The frozen-backbone head learns transcription
+matching at scale once the readout actually receives the audio;
+no backbone adaptation was needed for this task.
+
 ## Speed
 
 Extraction is engine-bound: tap readouts take the engine exclusively
