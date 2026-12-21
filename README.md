@@ -189,6 +189,13 @@ limit. After the fix, a 1,000/105/95 split from ground-truth transcripts gives:
 The task is discriminative (pick the verbatim transcript among length-matched candidates),
 so these numbers do not imply open-ended audio question answering.
 
+**MMSU (spoken language understanding, 4 options).** A frozen-backbone head trained on
+2,000 MMSU items reaches dev 67.0% / test 66.5% (n=200 each); a larger head (d=1024,
+4 blocks) does no better (66.0% / 65.5%), and the transcript-matching head transfers
+zero-shot at 60%. Qwen-Audio-Jev reports 82.38% on MMSU after jointly fine-tuning the
+audio encoder, backbone and head on ~500k examples across 15 tasks — the gap here is
+representation adaptation, not head capacity or data volume.
+
 ## 3. Speed
 
 Measured on this machine; please quote it together with the numbers.

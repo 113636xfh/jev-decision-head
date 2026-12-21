@@ -106,6 +106,14 @@ length-matched distractors): dev 98.1% (NLL 0.039), test 95/95
 matching at scale once the readout actually receives the audio;
 no backbone adaptation was needed for this task.
 
+Professional-benchmark check (MMSU, spoken language understanding):
+the transcript-matching head transfers zero-shot at 60% on dev
+(n=100). Trained on 2,000 MMSU items: dev 67.0% / test 66.5%
+(n=200), saturating at epoch 1-2; a larger head (d=1024, blocks=4)
+reaches 66.0% / 65.5%. Qwen-Audio-Jev reports 82.38% on MMSU after
+jointly fine-tuning encoder, backbone and head on ~500k examples.
+The bottleneck is representation adaptation, not head capacity.
+
 ## Speed
 
 Extraction is engine-bound: tap readouts take the engine exclusively
