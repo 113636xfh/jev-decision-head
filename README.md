@@ -148,6 +148,47 @@ model builds for free, and any number you publish has to name the build it came 
 second-build live readouts. Feature values and serving-stack identities differ, so this is not
 a weights-only causal ablation.*
 
+### 2.4 Port to Qwen4-35B-A3B
+
+The same protocol was ported to `Qwen4-35B-A3B` (40 layers, `n_embd` 2048, `hc` 4; head
+layers `19, 24, 29, 34, -1`, rescaled from the Flash geometry). The backbone is again used
+as released — no fine-tuning, no LoRA. These numbers are from an experimental build; no
+Qwen4 weights are shipped yet. Details: [docs/QWEN4.md](docs/QWEN4.md).
+
+**Text.** 10,156 Open-Jev items extracted with the packed prefill engine (many decision
+prompts per window, segment-isolated) and a 13.13 M-parameter head trained on the 4,478-item
+train split (dev-NLL checkpoint selection):
+
+| Split | accuracy | NLL |
+|---|---|---|
+| dev (1,369) | 87.14% | 0.336 |
+| test (1,103) | 74.07% | 0.659 |
+| OOD (2,325) | 87.57% | 0.332 |
+| calibration (881) | 73.44% | 0.688 |
+
+A stronger-regularisation variant (dropout 0.2, lr 7e-5) traded OOD (86.02%) for test
+(76.70%); the gap is distribution-driven, not a hyperparameter effect. The backbone's own
+single-token letter-logit baseline scores only ~41% on dev, so the head adds roughly
+45 points over direct readout.
+
+**Speed.** Packed prefill reaches ~1,700 tok/s end-to-end at 32 segments / ~18K tokens
+per window (0.21–0.33 s per decision packed average, not single-task latency). 64 segments
+do not fit a 16 GB GPU: per-segment GDN state is ~71 MiB and the super-chunk workspace
+exceeds the remaining VRAM.
+
+**Audio.** Real-speech transcription matching (4 options, same-language length-matched
+distractors). The first pilot failed (dev 0/10) because the server's latent path skipped
+audio preparation and never expanded audio into the prompt — a one-line fix, not a readout
+limit. After the fix, a 1,000/105/95 split from ground-truth transcripts gives:
+
+| Split | accuracy | NLL |
+|---|---|---|
+| dev (105) | 98.10% | 0.039 |
+| test (95) | 100.00% | 0.002 |
+
+The task is discriminative (pick the verbatim transcript among length-matched candidates),
+so these numbers do not imply open-ended audio question answering.
+
 ## 3. Speed
 
 Measured on this machine; please quote it together with the numbers.
