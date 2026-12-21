@@ -85,16 +85,19 @@ Audio spans use the expanded media span in the first ("question") slot
 of the Head layout; option and decision slots are unchanged.
 
 Real-speech validation (omni-label-100, machine-draft transcripts,
-55 transcription-matching items, 4 options): the head scores 0/10 dev
-and 2/12 test (chance 25%). A controlled probe shows why: swapping the
-audio for a different clip moves the decision-span vector by
-cos 0.99-0.999, while swapping the text prompt drops it to 0.75-0.88,
-and a "transcribe first" prompt does not help. The text-span readout
-is therefore essentially audio-blind in this path (audio rides a side
-channel and contributes no prompt tokens), even though generation
-transcribes the same clips near-verbatim. Audio decision heads need
-either latent spans over audio token positions (engine work) or a
-generation-mediated two-stage decision; neither is in place.
+55 transcription-matching items, 4 options): initially the head
+scored 0/10 dev and 2/12 test (chance 25%). A controlled probe
+showed every span bit-identical across different clips except a ~1%
+perturbation of the final token - because `_latent` only called
+`svc.prepare()` for image requests, so audio-only latent requests
+rendered the audio as a bare slot placeholder: no expansion, no
+embeddings. One-line server fix (call `prepare()` for audio too,
+commit `7c2c230a1` on the E5 VJP branch) makes prompt_tokens grow
+with the audio (434 vs 302 tokens for 8.9 s vs 3.7 s clips) and the
+media span differ strongly across clips (cos 0.80-0.93). Re-extracted
+with the fix, the same head scores dev 8/10 and test 12/12. The
+readout was never audio-blind; the latent path was dropping the
+audio. Small pilot (n=10/12), teacher-labelled transcripts.
 
 ## Speed
 
