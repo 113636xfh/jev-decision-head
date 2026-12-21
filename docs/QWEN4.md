@@ -84,6 +84,18 @@ length from `prompt_tokens`; step 2: expanded `latent_spans`).
 Audio spans use the expanded media span in the first ("question") slot
 of the Head layout; option and decision slots are unchanged.
 
+Real-speech validation (omni-label-100, machine-draft transcripts,
+55 transcription-matching items, 4 options): the head scores 0/10 dev
+and 2/12 test (chance 25%). A controlled probe shows why: swapping the
+audio for a different clip moves the decision-span vector by
+cos 0.99-0.999, while swapping the text prompt drops it to 0.75-0.88,
+and a "transcribe first" prompt does not help. The text-span readout
+is therefore essentially audio-blind in this path (audio rides a side
+channel and contributes no prompt tokens), even though generation
+transcribes the same clips near-verbatim. Audio decision heads need
+either latent spans over audio token positions (engine work) or a
+generation-mediated two-stage decision; neither is in place.
+
 ## Speed
 
 Extraction is engine-bound: tap readouts take the engine exclusively

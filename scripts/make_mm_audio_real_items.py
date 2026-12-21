@@ -45,9 +45,11 @@ def main():
                 break
         if not text or not os.path.exists(r['audio']['path']):
             continue
-        lang = r.get('language', ['?'])[0]
+        lang = r.get('language')
+        lang = lang[0] if isinstance(lang, list) and lang else (str(lang) if lang else '?')
+        lang_key = 'zh' if lang.startswith('zh') else lang
         pool.append({'clip': r['audio_id'], 'path': r['audio']['path'],
-                     'text': text, 'lang': lang, 'seconds': r['audio']['duration_sec']})
+                     'text': text, 'lang': lang_key, 'seconds': r['audio']['duration_sec']})
     print(f'pool: {len(pool)} clips with transcripts, '
           f'languages: {dict(Counter(p["lang"] for p in pool))}')
 
@@ -55,7 +57,7 @@ def main():
     for p in pool:
         cands = [q for q in pool
                  if q['clip'] != p['clip'] and q['lang'] == p['lang']
-                 and 0.6 * len(p['text']) <= len(q['text']) <= 1.7 * len(p['text'])]
+                 and 0.5 * len(p['text']) <= len(q['text']) <= 2.0 * len(p['text'])]
         cands.sort(key=lambda q: (abs(len(q['text']) - len(p['text'])), q['clip']))
         distractors = [q['text'] for q in cands[:args.n_options - 1]]
         if len(distractors) < args.n_options - 1:
