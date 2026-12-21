@@ -1,0 +1,130 @@
+From 0162e90e6d56f1cc5c7a804cfcf3e13c7ee470f1 Mon Sep 17 00:00:00 2001
+From: xfh <xfh@e5-server>
+Date: Mon, 21 Dec 2026 00:25:29 +0800
+Subject: [PATCH 3/6] feat(packed-latent): run_multi routing with per-segment
+ sessions and on_layer hooks
+
+Scope: engine/src/prefill/prefill.cpp (lm_run: cumulative seg_base and
+on_layer invocation per sub-chunk in packed coordinates, before the
+host download); engine/src/program/generate.cpp (latseg validation,
+packed branch: per-segment SessionState allocation, one run_multi over
+the partition, lat_flush + minimal DONE, single-stage only); server.py
+already forwards latent_segments (previous commit).
+
+Single-segment behaviour is untouched (no latseg -> no new code path).
+Packed segments get independent KV/GDN/SSM state via their own
+SessionState in lm_run; PLE history is per-segment already.
+
+Session: 01a2933e-c7bc-717d-a7d2-0ede2e23a3a5
+---
+ engine/src/prefill/prefill.cpp  |  7 ++++
+ engine/src/program/generate.cpp | 60 +++++++++++++++++++++++++++++++--
+ 2 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 0538fab52..f0a12a8b7 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -9696,6 +9696,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+     const bool multi = segs.size() > 1;
+     int64_t n = 0;                       // all the prompts' tokens
+     for (const Seg& sg : segs) n += sg.n;
++    // packed-latent: cumulative packed offset of each segment (the on_layer hook
++    // reports positions in packed coordinates, as a single-prompt run would).
++    std::vector<int64_t> seg_base(segs.size());
++    for (size_t i = 0; i < segs.size(); ++i) seg_base[i] = i ? seg_base[i - 1] + segs[i - 1].n : 0;
+     const int64_t pos0 = segs[0].pos0;   // (only the progress line's)
+     const auto t_start = Clock::now();
+     const cudaStream_t cs = (cudaStream_t) m.cs;
+@@ -10773,6 +10777,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                         gr_write(m.R, m.bo, m.inj, HC, T, cs);
+                     }
+                 }
++                // packed-latent: the sub-chunk's completed layer output is in m.R;
++                // report it in packed coordinates (segment base + in-segment offset).
++                if (on_layer && !on_layer(m.R, l, T, seg_base[(size_t) sub.seg] + c0, (void*) m.cs, err)) return false;
+                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done
+                     cudaEventRecord(lb.ev_done[c & 1], cs);
+                     cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 25a1ed5bb..6bd81df12 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -21848,9 +21848,9 @@ int main(int argc, char** argv) {
+                     else if (key == "latseg") {
+                         const std::string sv = tok.substr(eq + 1);
+                         for (size_t l0 = 0; l0 < sv.size() && lat_segments.size() < 512;) {
+-                            const size_t l1 = sv.find(,, l0);
++                            const size_t l1 = sv.find(',', l0);
+                             const std::string kk = sv.substr(l0, l1 == std::string::npos ? std::string::npos : l1 - l0);
+-                            const size_t colon = kk.find(:);
++                            const size_t colon = kk.find(':');
+                             if (colon != std::string::npos && colon > 0) {
+                                 const int64_t a = std::strtoll(kk.c_str(), nullptr, 10);
+                                 const int64_t b = std::strtoll(kk.c_str() + colon + 1, nullptr, 10);
+@@ -24901,6 +24901,62 @@ int main(int argc, char** argv) {
+                     std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
+                                  "%lld)\n", (long long) req_pin, (long long) read_from);
+             }
++            // packed-latent (docs/packed-latent-design.md): one run_multi over the latseg partition.
++            // Each segment gets its own SessionState (KV + GDN state + PLE history are per-segment in
++            // lm_run), so readouts never mix prompts. Single-stage only: a layer split's hand-off
++            // (stages non-empty) is declined, as run_multi itself declines it.
++            if (lat_fast_active && !lat_segments.empty()) {
++                if (!stages.empty()) {
++                    std::printf("ERR latseg: packed latent readouts need a single-stage engine (no layer split)\n");
++                    continue;
++                }
++                const auto packed_t0 = Clock::now();
++                std::vector<std::unique_ptr<strata::core::SessionState>> packed_states;
++                std::vector<void*> packed_bufs;
++                const uint64_t packed_bytes = strata::core::session_bytes(g, o.max_context, K, 0, -1);
++                bool packed_ok = true;
++                for (size_t i = 0; i < lat_segments.size(); ++i) {
++                    auto u = std::make_unique<strata::core::SessionState>();
++                    void* buf = nullptr;
++                    if (cudaMalloc(&buf, packed_bytes) != cudaSuccess ||
++                        strata::core::session_init(g, o.max_context, K, buf, *u, 0, -1) == 0) {
++                        std::fprintf(stderr, "strata serve: packed latent: segment %zu session does not fit\n", i);
++                        cudaGetLastError();
++                        if (buf != nullptr) cudaFree(buf);
++                        packed_ok = false;
++                        break;
++                    }
++                    strata::core::session_zero(*u, g, nullptr, nullptr);
++                    packed_bufs.push_back(buf);
++                    packed_states.push_back(std::move(u));
++                }
++                if (packed_ok) {
++                    std::vector<strata::prefill::Prefill::Seg> segs;
++                    for (size_t i = 0; i < lat_segments.size(); ++i) {
++                        strata::prefill::Prefill::Seg sg;
++                        sg.tokens = ids.data() + lat_segments[i].a;
++                        sg.n = lat_segments[i].b - lat_segments[i].a;
++                        sg.pos0 = lat_segments[i].a;   // packed-absolute: on_layer reports in these coords
++                        sg.stage_ss.push_back(packed_states[i].get());
++                        segs.push_back(sg);
++                    }
++                    std::string ce;
++                    packed_ok = sp.run_multi(segs, ce);
++                    if (!packed_ok)
++                        std::fprintf(stderr, "strata serve: packed latent run_multi declined: %s\n", ce.c_str());
++                }
++                for (void* b : packed_bufs) cudaFree(b);
++                if (!packed_ok) {
++                    std::printf("ERR packed latent readout failed\n");
++                    continue;
++                }
++                lat_flush();
++                const double packed_ms = std::chrono::duration<double, std::milli>(Clock::now() - packed_t0).count();
++                std::printf("DONE 0 %lld %.1f 0.0 length 0 0 0 0 0 0 0 0.0 0 0 chunk=%lld experts_streamed=0\n",
++                            (long long) n, packed_ms, (long long) sp.chunk());
++                std::fflush(stdout);
++                continue;
++            }
+             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+             if (lat_fast_active && !req_ckpt && req_pin <= 0 && reread_to <= 0)
+                 cuts = {n - 1};
+-- 
+2.43.0
+

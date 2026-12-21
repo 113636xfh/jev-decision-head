@@ -1,0 +1,105 @@
+From d2a7a6985d24619fe6c5910d519ac9b13777939a Mon Sep 17 00:00:00 2001
+From: xfh <xfh@e5-server>
+Date: Sun, 20 Dec 2026 23:46:02 +0800
+Subject: [PATCH 1/6] docs(packed-latent): design for segment-isolated packed
+ prefill
+
+Packed latent readouts: one prefill window carrying N independent
+decision prompts, isolated by segment masks (QSA indexer range,
+GDN/SSM state reset, PLE n-gram clamp). Protocol: latseg= sampling
+key. Verification: single-segment bitwise identity + packed-vs-single
+feature tolerance. Branch feat/packed-latent, revertable as a series.
+---
+ docs/packed-latent-design.md | 80 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 80 insertions(+)
+ create mode 100644 docs/packed-latent-design.md
+
+diff --git a/docs/packed-latent-design.md b/docs/packed-latent-design.md
+new file mode 100644
+index 000000000..2eb5fc68d
+--- /dev/null
++++ b/docs/packed-latent-design.md
+@@ -0,0 +1,80 @@
++# Packed latent readouts (segment-isolated batch prefill)
++
++Branch: `feat/packed-latent` (off `merge/studio-vjp-prod`). Every commit on
++this branch is scoped to this feature so the whole series can be reverted
++with a single `git revert` / branch drop.
++
++## Goal
++
++One prefill window carrying N independent decision prompts, with
++attention/recurrence isolation between them, so that:
++
++- extraction throughput goes from ~1 item/s (per-request fixed cost
++  ~0.5-1.0 s: tap staging synchronisation + latent file write/read +
++  base64/JSON) to prefill-bound (~2000-2500 tok/s at 30k windows);
++- inference serves many decisions per forward pass the same way.
++
++## Why not just concatenate
++
++Causal attention and the GDN/SSM recurrence carry information across
++positions. Concatenating prompts without isolation makes item B's
++readouts depend on item A — silent contamination. The engine has no
++attention-mask or segment-reset mechanism today (the `--batch` path only
++interleaves single-sequence windows; "a real batched prefill" is
++explicitly not implemented).
++
++## Design
++
++### Protocol
++
++GEN lines gain an optional `latseg=a:b,a:b,...` sampling key: a
++partition of the prompt into segments. The server forwards it from a
++new `latent_segments` request field. Absent = single segment (current
++behaviour, bitwise unchanged).
++
++Validation: segments must be sorted, non-overlapping, cover
++`[0, n)` exactly, each at least 1 token. Latent spans are absolute
++positions as today and must lie inside one segment (enforced by the
++hook, which drops out-of-segment span parts instead of leaking).
++
++### Isolation mechanisms
++
++1. **QSA (sparse) attention**: the indexer selects KV cells per query
++   (`sel_ids`). Selection is restricted to `[segment_start, q]` for
++   every query. Implemented by filtering the selection at the host
++   after the indexer kernel, before the attention kernel launch
++   (selection is an int32 array; masking is a range test).
++2. **GDN/SSM recurrence**: the recurrent state and conv buffer are
++   zeroed when a chunk begins at a segment start. Chunks that straddle
++   a boundary are split at the boundary so a reset never happens
++   mid-chunk. State lives per layer in `ss.gdn_state`; reset is a
++   device memset of the layer's state+conv region.
++3. **PLE**: n-gram keys/values are built from token windows; windows
++   are clamped to the segment start (positions before the segment
++   contribute nothing), so boundary tokens see only their own segment.
++
++### Latent readout
++
++Unchanged: the `on_layer` hook already records per (span, tap) by
++absolute position `q`. With segments, a span's rows come only from its
++segment because attention/recurrence never mixed them. The STRLAT file
++format is unchanged.
++
++### Verification
++
++- Single-segment (no `latseg`) output must be bitwise identical to the
++  pre-change build.
++- Packed vs single-item extraction of the same items: decision
++  features must match to float tolerance (max abs diff < 1e-3 after
++  FP16 archival), except PLE boundary effects on the first two tokens
++  of a segment (spans never cover segment starts except the template
++  prefix, which is identical in both modes).
++- Throughput: 20 items packed vs serial, prefill tok/s at 30k+.
++
++## Out of scope
++
++- True simultaneous multi-sequence prefill kernels (the `--batch`
++  scheduler stays as is). Packing is one sequence with segment masks,
++  which is what decision extraction needs.
++- Image/audio packing: media expansion stays server-side; packed mode
++  is text-only for now.
+-- 
+2.43.0
+

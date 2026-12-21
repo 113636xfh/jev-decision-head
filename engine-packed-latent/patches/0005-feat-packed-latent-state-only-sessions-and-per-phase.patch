@@ -1,0 +1,209 @@
+From 99e97fc960b9407e28a85f1f312dad70d7ed988a Mon Sep 17 00:00:00 2001
+From: xfh <xfh@e5-server>
+Date: Mon, 21 Dec 2026 18:24:30 +0800
+Subject: [PATCH 5/6] feat(packed-latent): state-only sessions and per-phase
+ timing
+
+Add session_state_bytes() / session_init_state_only() to engine core:
+multi-prompt prefill keeps only GDN recurrence, QSA KV/indexer state,
+PLE history, and a dummy block.R for session_zero, skipping all scratch
+arenas (lm_run uses its own Impl/lb buffers). Frees ~79 MiB per segment
+of VRAM and makes 32-segment packs fit on GPU0 with expert-cache 1500
+(18K tokens, ~1716 tok/s, 0.21-0.33 s/item packed average).
+
+Packed branch reports lend_ms / run_ms / refill_ms on the DONE line
+(forwarded by terminal/serve/server.py) to split fixed overhead from
+prefill throughput. lend is negligible; run dominates; hooks ~13%.
+
+Session: 01a2933e-c7bc-717d-a7d2-0ede2e23a3a5
+---
+ engine/include/strata/core/session.hpp |  9 +++
+ engine/src/core/session.cpp            | 80 ++++++++++++++++++++++++++
+ engine/src/program/generate.cpp        | 18 ++++--
+ 3 files changed, 103 insertions(+), 4 deletions(-)
+
+diff --git a/engine/include/strata/core/session.hpp b/engine/include/strata/core/session.hpp
+index 4f6f5579e..c36055bc1 100644
+--- a/engine/include/strata/core/session.hpp
++++ b/engine/include/strata/core/session.hpp
+@@ -114,6 +114,15 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
+ /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                       int64_t layer_lo = 0, int64_t layer_hi = -1);
++/// State-only session size for multi-prompt prefill segments: GDN recurrence, QSA KV/indexer
++/// and PLE history only (no scratch arenas). See session_init_state_only.
++uint64_t session_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k,
++                             int64_t layer_lo = 0, int64_t layer_hi = -1);
++/// State-only counterpart of session_init for lm_run packed segments. lm_run reads no
++/// session scratch; do not use for decode. session_zero runs unchanged on it.
++uint64_t session_init_state_only(const ModelGeometry& g, int64_t max_cells, int64_t k,
++                                 void* base, SessionState& s, int64_t layer_lo = 0,
++                                 int64_t layer_hi = -1);
+ /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
+ /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
+ void session_release(SessionState& s);
+diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
+index 1a4a95e82..f15c6d172 100644
+--- a/engine/src/core/session.cpp
++++ b/engine/src/core/session.cpp
+@@ -154,6 +154,86 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
+     return used;
+ }
+ 
++
++// State-only session for multi-prompt prefill (lm_run's packed segments): the same sequence
++// state as session_init (GDN recurrence, QSA KV/indexer, PLE history), but none of the
++// scratch arenas (gdn/qsa/moe/block buffers). lm_run reads none of those from the session -
++// it works in its own Impl/lb buffers - so a packed segment pays only for state, and many
++// segments fit where full sessions would not. `session_zero` still runs unchanged: it
++// touches only block.R (a small dummy carve here), gdn_state, the QSA states and ple_hist.
++// Scratch pointer structs stay value-initialized; do not use a state-only session for decode.
++namespace {
++void session_state_range(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi,
++                         int64_t& qsa_ord0, int64_t& qsa_alloc, int64_t& gdn_ord0, int64_t& gdn_alloc) {
++    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
++    if (layer_lo < 0) layer_lo = 0;
++    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
++    const int64_t q_n_range = layer_hi / I - layer_lo / I;
++#ifdef STRATA_WITH_LOOP
++    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
++    const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
++#else
++    const int64_t extra_q = 0, extra_g = 0;
++#endif
++    qsa_ord0 = layer_lo / I;
++    qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
++    gdn_ord0 = layer_lo - layer_lo / I;
++    gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
++}
++}  // namespace
++
++uint64_t session_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo,
++                             int64_t layer_hi) {
++    (void) k;
++    int64_t qsa_ord0, qsa_alloc, gdn_ord0, gdn_alloc;
++    session_state_range(g, layer_lo, layer_hi, qsa_ord0, qsa_alloc, gdn_ord0, gdn_alloc);
++    uint64_t n = 0;
++    n += (uint64_t) g.hc * (uint64_t) g.n_embd * 4;                       // dummy block.R for session_zero
++    n += (uint64_t) gdn_alloc * gdn_state_floats(g) * 4;
++    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
++    n += g.n_qsa_layers() > 0 ? first + (uint64_t) (qsa_alloc - 1) * rest : 0;
++    n += ple_hist_bytes();
++    return align_up(n, SESSION_STATE_ALIGN) + 4096;
++}
++
++uint64_t session_init_state_only(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base,
++                                 SessionState& s, int64_t layer_lo, int64_t layer_hi) {
++    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
++    if (layer_lo < 0) layer_lo = 0;
++    uint8_t* p = (uint8_t*) base;
++    uint64_t used = 0;
++    auto take = [&](uint64_t bytes) {
++        uint8_t* r = p + used;
++        used = align_up(used + bytes, SESSION_STATE_ALIGN);
++        return r;
++    };
++    s.max_cells = max_cells;
++    s.k = k;
++    s.layer_lo = layer_lo;
++    s.layer_hi = layer_hi;
++    session_state_range(g, layer_lo, layer_hi, s.qsa_ord0, s.qsa_alloc, s.gdn_ord0, s.gdn_alloc);
++    // Dummy residual for session_zero's memset; lm_run never reads s.R / s.block.R.
++    s.block.R = (float*) take((uint64_t) g.hc * (uint64_t) g.n_embd * 4);
++    s.R = s.block.R;
++    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
++    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
++    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
++#ifdef STRATA_WITH_LOOP
++    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, std::max<int64_t>(g.qsa_interval, 1)),
++                                               s.qsa_ord0 + s.qsa_alloc);
++    s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
++#else
++    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
++#endif
++    uint8_t* qp = (uint8_t*) s.qsa_state_arena;
++    for (int64_t j = 0; j < s.qsa_alloc; ++j)
++        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
++                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
++            return 0;
++    s.ple_hist = (float*) take(ple_hist_bytes());
++    return used;
++}
++
+ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::string& error) {
+ #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+     (void) g; (void) device; error = "deferred GDN is CUDA-only"; return false;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 24711cb16..f84bc42e3 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -24924,10 +24924,12 @@ int main(int argc, char** argv) {
+                 // slots as if they were resident experts. Lend for the whole packed prompt, refill
+                 // after the read on every path.
+                 std::string lend_err;
++                const auto lend_t0 = Clock::now();
+                 if (!lend(n, lend_err, 0)) {
+                     std::printf("ERR lending the packed latent read its slots failed: %s\n", lend_err.c_str());
+                     continue;
+                 }
++                const double lend_ms = std::chrono::duration<double, std::milli>(Clock::now() - lend_t0).count();
+                 std::vector<std::unique_ptr<strata::core::SessionState>> packed_states;
+                 std::vector<void*> packed_bufs;
+                 // Packed sessions only ever hold their own segment: size each by the
+@@ -24939,11 +24941,13 @@ int main(int argc, char** argv) {
+                 bool packed_ok = true;
+                 for (size_t i = 0; i < lat_segments.size(); ++i) {
+                     const int64_t seg_ctx = (lat_segments[i].b - lat_segments[i].a) + 16;
+-                    const uint64_t seg_bytes = strata::core::session_bytes(g, seg_ctx, K, 0, -1);
++                    // State-only session: lm_run reads no session scratch, so a packed segment
++                    // pays only for GDN/QSA/PLE state (many segments fit where full sessions did not).
++                    const uint64_t seg_bytes = strata::core::session_state_bytes(g, seg_ctx, K, 0, -1);
+                     auto u = std::make_unique<strata::core::SessionState>();
+                     void* buf = nullptr;
+                     if (cudaMalloc(&buf, seg_bytes) != cudaSuccess ||
+-                        strata::core::session_init(g, seg_ctx, K, buf, *u, 0, -1) == 0) {
++                        strata::core::session_init_state_only(g, seg_ctx, K, buf, *u, 0, -1) == 0) {
+                         packed_err = "segment " + std::to_string(i) + " session does not fit";
+                         std::fprintf(stderr, "strata serve: packed latent: %s\n", packed_err.c_str());
+                         cudaGetLastError();
+@@ -24961,6 +24965,7 @@ int main(int argc, char** argv) {
+                     packed_ok = false;
+                     packed_err = "synchronizing the packed session initialization failed";
+                 }
++                double run_ms = 0;
+                 if (packed_ok) {
+                     std::vector<strata::prefill::Prefill::Seg> segs;
+                     for (size_t i = 0; i < lat_segments.size(); ++i) {
+@@ -24974,13 +24979,16 @@ int main(int argc, char** argv) {
+                         segs.push_back(sg);
+                     }
+                     std::string ce;
++                    const auto run_t0 = Clock::now();
+                     packed_ok = sp.run_multi(segs, ce);
++                    run_ms = std::chrono::duration<double, std::milli>(Clock::now() - run_t0).count();
+                     if (!packed_ok) {
+                         packed_err = "run_multi declined: " + ce;
+                         std::fprintf(stderr, "strata serve: packed latent run_multi declined: %s\n", ce.c_str());
+                     }
+                 }
+                 for (void* b : packed_bufs) cudaFree(b);
++                const auto refill_t0 = Clock::now();
+                 std::string refill_err;
+                 if (!refill(refill_err)) {
+                     std::printf("ERR refilling a lent slot after the packed latent read failed: %s\n",
+@@ -24993,8 +25001,10 @@ int main(int argc, char** argv) {
+                 }
+                 lat_flush();
+                 const double packed_ms = std::chrono::duration<double, std::milli>(Clock::now() - packed_t0).count();
+-                std::printf("DONE 0 %lld %.1f 0.0 length 0 0 0 0 0 0 0 0.0 0 0 chunk=%lld experts_streamed=0\n",
+-                            (long long) n, packed_ms, (long long) sp.chunk());
++                const double refill_ms = std::chrono::duration<double, std::milli>(Clock::now() - refill_t0).count();
++                std::printf("DONE 0 %lld %.1f 0.0 length 0 0 0 0 0 0 0 0.0 0 0 chunk=%lld experts_streamed=0 "
++                            "lend_ms=%.1f run_ms=%.1f refill_ms=%.1f\n",
++                            (long long) n, packed_ms, (long long) sp.chunk(), lend_ms, run_ms, refill_ms);
+                 std::fflush(stdout);
+                 continue;
+             }
+-- 
+2.43.0
+

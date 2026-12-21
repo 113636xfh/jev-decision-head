@@ -1,0 +1,118 @@
+From d582d754966abcbd077d67d486be6eaaedc67d45 Mon Sep 17 00:00:00 2001
+From: xfh <xfh@e5-server>
+Date: Sun, 20 Dec 2026 23:52:07 +0800
+Subject: [PATCH 2/6] feat(packed-latent): latseg protocol parsing, validation,
+ server forwarding
+
+Scope: engine/src/program/generate.cpp (parse latseg=a:b,... into
+lat_segments; validate it partitions [0, n) exactly, ERR otherwise)
+and terminal/serve/server.py (forward latent_segments as latseg=,
+require latent_taps). No behaviour change yet: the vector is parsed
+and validated but not consumed; run_multi routing lands next.
+
+Session: 01a2933e-c7bc-717d-a7d2-0ede2e23a3a5
+---
+ engine/src/program/generate.cpp | 39 +++++++++++++++++++++++++++++++++
+ terminal/serve/server.py        |  8 +++++++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 2e9df0a20..25a1ed5bb 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -21410,6 +21410,10 @@ int main(int argc, char** argv) {
+             std::vector<float> lat_tap_v;
+             struct LatSpan { int64_t a, b; };
+             std::vector<LatSpan> lat_spans;
++            // packed-latent (docs/packed-latent-design.md): `latseg=a:b,a:b,...` partitions the prompt
++            // into independently-isolated segments for one prefill window. Parsed and validated
++            // here; the run_multi routing that consumes it lands in a follow-up commit.
++            std::vector<LatSpan> lat_segments;
+             bool lat_pool_last = false, lat_pool_mean = false;
+             std::vector<float> lat_sp_sum, lat_sp_last, lat_sp_scratch;
+             std::vector<std::vector<float>> lat_sp_raw;
+@@ -21840,6 +21844,22 @@ int main(int argc, char** argv) {
+                         }
+                         if (!lat_spans.empty()) ver.enable_taps();
+                     }
++                    // packed-latent: `latseg=A:B,C:D,...` (absolute prompt positions, in order).
++                    else if (key == "latseg") {
++                        const std::string sv = tok.substr(eq + 1);
++                        for (size_t l0 = 0; l0 < sv.size() && lat_segments.size() < 512;) {
++                            const size_t l1 = sv.find(,, l0);
++                            const std::string kk = sv.substr(l0, l1 == std::string::npos ? std::string::npos : l1 - l0);
++                            const size_t colon = kk.find(:);
++                            if (colon != std::string::npos && colon > 0) {
++                                const int64_t a = std::strtoll(kk.c_str(), nullptr, 10);
++                                const int64_t b = std::strtoll(kk.c_str() + colon + 1, nullptr, 10);
++                                if (b > a) lat_segments.push_back(LatSpan{a, b});
++                            }
++                            if (l1 == std::string::npos) break;
++                            l0 = l1 + 1;
++                        }
++                    }
+                     else if (key == "latpool") {
+                         const std::string pv = tok.substr(eq + 1);
+                         lat_pool_last = pv.find("last") != std::string::npos;
+@@ -21909,6 +21929,25 @@ int main(int argc, char** argv) {
+                 continue;
+             }
+             const int64_t n = (int64_t) ids.size();
++            if (!lat_segments.empty()) {
++                // packed-latent: segments must partition [0, n) exactly.
++                int64_t expect = 0;
++                for (const LatSpan& s : lat_segments) {
++                    if (s.a != expect || s.b > n) {
++                        std::printf("ERR latseg: segments must partition [0, %lld) in order, got [%lld, %lld) at position %lld\n",
++                                    (long long) n, (long long) s.a, (long long) s.b, (long long) expect);
++                        expect = -1;
++                        break;
++                    }
++                    expect = s.b;
++                }
++                if (expect != n) {
++                    if (expect >= 0)
++                        std::printf("ERR latseg: segments end at %lld, prompt is %lld tokens\n",
++                                    (long long) expect, (long long) n);
++                    continue;
++                }
++            }
+             for (LatSpan& s : lat_spans) {
+                 const int64_t a = std::clamp<int64_t>(s.a, 0, n), b = std::clamp<int64_t>(s.b, 0, n);
+                 if (a != s.a || b != s.b)
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 172bfd0ba..8242ad104 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -1818,6 +1818,10 @@ class StrataEngine:
+                     lpo = sampling.get("latent_pool")
+                     if isinstance(lpo, str) and lpo:
+                         keys += f" latpool={readout_value('latent_pool', lpo)}"
++                        # packed-latent: latent_segments ("A:B,C:D") forwards as latseg=.
++                        lsg = sampling.get("latent_segments")
++                        if isinstance(lsg, str) and lsg:
++                            keys += f" latseg={readout_value('latent_segments', lsg)}"
+                 else:
+                     ls = sampling.get("latent_span")
+                     if isinstance(ls, str) and ls:
+@@ -10368,6 +10372,8 @@ def make_handler(svc: Service):
+                 for a, b in bounds:
+                     if not 0 <= a < b <= len(ids):
+                         raise ValueError(f"latent_spans: {a}-{b} is outside the prompt ({len(ids)} tokens)")
++            if sampling.get("latent_segments") and not taps:
++                raise ValueError("latent_segments requires latent_taps")
+             if taps:
+                 n_layers = int(getattr(svc, "latent_n_layers", 0) or
+                                (getattr(svc.engine, "info", {}) or {}).get("n_layers", 0))
+@@ -10425,6 +10431,8 @@ def make_handler(svc: Service):
+                             # the taps are what this request is for; the final-residual kinds are added only when
+                             # asked, so that a plain tap read-out does not pay for them (and vice versa)
+                             samp["latent_taps"] = taps
++                            if isinstance(req.get("latent_segments"), str):
++                                samp["latent_segments"] = req["latent_segments"]
+                             if spans:
+                                 samp["latent_spans"] = spans
+                                 if pool:
+-- 
+2.43.0
+

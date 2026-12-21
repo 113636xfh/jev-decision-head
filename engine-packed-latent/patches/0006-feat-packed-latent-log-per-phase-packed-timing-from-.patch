@@ -1,0 +1,42 @@
+From 9d62035d97766153a90942ce3e8ecb3183c30d42 Mon Sep 17 00:00:00 2001
+From: xfh <xfh@e5-server>
+Date: Mon, 21 Dec 2026 18:24:39 +0800
+Subject: [PATCH 6/6] feat(packed-latent): log per-phase packed timing from
+ DONE line
+
+Parse lend_ms/run_ms/refill_ms from the packed DONE line and log them
+via the server. Session: 01a2933e-c7bc-717d-a7d2-0ede2e23a3a5
+---
+ terminal/serve/server.py | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 1100f1be3..bdb4b629b 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -1442,6 +1442,11 @@ class StrataEngine:
+                     self.last[key] = int(value)
+                 except ValueError:
+                     pass
++            elif eq and key in ("lend_ms", "run_ms", "refill_ms"):
++                try:
++                    self.last[key] = float(value)
++                except ValueError:
++                    pass
+ 
+     @contextlib.contextmanager
+     def _exclusive_control(self):
+@@ -10550,6 +10555,10 @@ def make_handler(svc: Service):
+                     covered[key] = True
+                 if set(covered) != expected:
+                     raise RuntimeError("missing span/layer/pool readout")
++            _lt = getattr(svc.engine, "last", {}) or {}
++            if any(k in _lt for k in ("lend_ms", "run_ms", "refill_ms")):
++                print("[strata] packed latent timing: prompt_tokens=%s lend_ms=%s run_ms=%s refill_ms=%s"
++                      % (_lt.get("prompt_tokens"), _lt.get("lend_ms"), _lt.get("run_ms"), _lt.get("refill_ms")), flush=True)
+             if req.get("latent_binary", False):
+                 if req.get("latent_binary") is not True:
+                     raise ValueError("latent_binary must be a boolean")
+-- 
+2.43.0
+

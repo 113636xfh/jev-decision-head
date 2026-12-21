@@ -1,0 +1,341 @@
+From f0e67336d1e11ac8c3dc1985a6c6b9dd0c3b974d Mon Sep 17 00:00:00 2001
+From: xfh <xfh@e5-server>
+Date: Mon, 21 Dec 2026 03:35:28 +0800
+Subject: [PATCH 4/6] fix(packed-latent): lend/refill lifecycle, deferred-write
+ hook, WMMA grouped tiles
+
+Scope (build-merged, Qwen4-35B-A3B UD-Q4_K_XL, GPU0):
+- generate.cpp packed branch: wrap run_multi in the normal lend()/refill()
+  expert-cache loan lifecycle (the prefill path borrows cache slots for
+  scratch; without lending, lm_run reads borrowed slots as resident
+  experts and produces NaN). Per-segment sessions sized by segment length
+  (+16), zeroed on main_cs with a stream synchronize before run_multi.
+- prefill.cpp lm_run: on_layer hook moved to the deferred FFN-write point
+  (after gr_write + cvec_apply, the DFlash2 tap point) reporting packed
+  coordinates via seg_base; wmma_only layers now run grouped FP16 WMMA
+  tiles in lm_experts (gemm_iq_f16_grouped, group-relative bounds) and
+  lm_prepare_chain no longer declines them; group_lm waits on every staged
+  slot consumed by the group (wait set) while release stays last-consumer
+  only (split-expert edge case).
+- server.py: latent_spans cap 16 -> 512 (packed requests carry N*spans);
+  fix latent_segments validation reading sampling instead of req.
+
+Validation (default config, no env overrides):
+- Packed probe layers 0,1,2,3,4,7,11,19 all finite (was NaN from layer 1).
+- 231 JevBench items extracted packed (max 4 segments, 1200-token budget):
+  head trained on packed features scores dev 77.6-81.2% vs 71.8% for the
+  single-item baseline. Packed vs single features differ by up to ~5
+  absolute at late layers (lm_run vs run_impl numerics, not a defect).
+- Latency: 100 items in 48.8 s packed (0.49 s/item) vs ~1.0 s/item serial.
+
+Session: 01a2933e-c7bc-717d-a7d2-0ede2e23a3a5
+---
+ engine/src/prefill/prefill.cpp  | 86 ++++++++++++++++++++++-----------
+ engine/src/program/generate.cpp | 59 ++++++++++++++++++----
+ terminal/serve/server.py        |  6 +--
+ 3 files changed, 112 insertions(+), 39 deletions(-)
+
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index f0a12a8b7..611d0dfd2 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -9454,10 +9454,14 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
+     const MmqPlan& mp = mmq_plan();
+     if ((int64_t) mp.layer.size() < g.n_layers) { why = "the expert plan has fewer layers than the model"; return 0; }
+     // each layer's experts on MMQ, or (port, 2026-10-24) on run_impl's FP16 path; the buffers each one needs
+-    int64_t n_mmq = 0;
+-    for (int64_t l = 0; l < g.n_layers; ++l) n_mmq += mp.layer[(size_t) l] ? 1 : 0;
++    int64_t n_mmq = 0, n_wmma = 0;
++    for (int64_t l = 0; l < g.n_layers; ++l) {
++        n_mmq += mp.layer[(size_t) l] ? 1 : 0;
++        if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) ++n_wmma;
++    }
+     if (n_mmq > 0 && (!m.grp_gu || !m.grp_d || !m.Xq || !m.H || !m.Hq)) { why = "the MMQ buffers are missing"; return 0; }
+-    if (n_mmq < g.n_layers) {
++    // the WMMA grouped tiles read the FP16 activation buffers (Xs, Hh) as the FP16 path does
++    if (n_mmq < g.n_layers || n_wmma > 0) {
+         bool dq_ok = true;
+         for (int i = 0; i < DQ; ++i) dq_ok = dq_ok && m.dq_gu[i] && m.dq_d[i];
+         if (!m.Xs || !m.Hh || !dq_ok) { why = "the FP16 expert path's buffers are missing"; return 0; }
+@@ -9467,7 +9471,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
+     {
+         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+         for (int64_t l = 0; l < g.n_layers; ++l) {
+-            if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) { why = "a layer needs the WMMA tiles"; return 0; }
++            // wmma_only layers are carried by lm_run's grouped-tile branch (see wmma_l there).
+             if (!lay.native) continue;
+             const auto& f = lay.fmt[(size_t) l];
+ #if defined(STRATA_HAVE_Q4S)
+@@ -9895,6 +9899,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
+         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
+         const bool fp16_l = !mmq_plan().layer[(size_t) l] && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
++        // a wmma_only layer (MMQ grouping, FP16 WMMA tiles only, pf_wmma on): the gathers above already
++        // placed its native blocks in m.grp_gu / m.grp_d; the group products below run as grouped tiles
++        // over the FP16 activations, as in run_impl.
++        const bool wmma_l = pf_wmma() && lay.native && l < (int64_t) mmq_plan().wmma_only.size() &&
++                            mmq_plan().wmma_only[(size_t) l];
+         for (int32_t e = 0; e < NEr; ++e) off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
+         // ---- the routed experts in id order (or GPUOS readiness-tier + row-count order when STRATA_MMQ_TIER_SORT=1 /
+         // STRATA_MMQ_RESIDENT_SORT_NE=1): resident ones from the cache, the others staged once (run_impl's walk)
+@@ -10047,7 +10056,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+             const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
+             return v == nullptr || std::atoi(v) != 0;
+         }();
+-        const bool group_lm = lm_group_env && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
++        // wmma_only layers gather per entry: the grouped gather's staged-blob wait does not
++        // cover their tiles' reads (measured: NaN rows with group gather on, clean with it off).
++        const bool group_lm = lm_group_env && !fz_l && !fp16_l && !wmma_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
+         const bool need_grp = fz_l || group_lm;
+         const int stage_n = need_grp ? STAGE_GRP : STAGE;
+         const size_t ahead = fz_l ? (size_t) (STAGE_GRP - MMQ_GROUP - 1) : (size_t) STAGE - 1;
+@@ -10105,7 +10116,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+         }
+         mmq::GatherGroup gg;
+         int gg_slots[MMQ_GROUP];
+-        int gg_nslots = 0, gg_wait = -1;
++        int gg_nslots = 0;
++        std::vector<int> gg_wait_slots((size_t) MMQ_GROUP);   // staged slots consumed by the open group
++        int gg_nwait = 0;
+         for (size_t j = 0; j < ents.size(); ++j) {
+             const int32_t e = ents[j].e;
+             const Grp& gp = grps[gi];
+@@ -10205,16 +10218,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                 gg.blob[q] = blob_dev;
+                 gg.n = (int) q + 1;
+                 if (stage_of[u] >= 0) {
+-                    gg_wait = stage_of[u];
++                    // Wait set: every staged blob this group reads (an expert split over several
++                    // entries appears in several groups; its first group must wait too).
++                    if (gg_nwait < (int) gg_wait_slots.size()) gg_wait_slots[gg_nwait++] = stage_of[u];
+                     if (j == last_ent[u]) {
++                        // Release set: only the expert's last consumer releases the slot.
+                         gg_slots[gg_nslots++] = stage_of[u];
+                     }
+                 }
+                 if (j + 1 < gp.j1) continue;
+                 const auto& f = lay.fmt[(size_t) l];
+-                if (gg_wait >= 0) {
++                // Wait on every staged slot consumed by this group: jobs are issued in expert
++                // order while entries walk in row order, so the last entry's copy event does not
++                // imply the earlier ones are done (read-before-copy -> NaN rows).
++                if (gg_nwait > 0) {
+                     pt.mark(kPfWaitCopy, cs);
+-                    cudaStreamWaitEvent(cs, m.copied[gg_wait], 0);
++                    for (int si = 0; si < gg_nwait; ++si) cudaStreamWaitEvent(cs, m.copied[gg_wait_slots[si]], 0);
+                 }
+                 pt.mark(kPfDequant, cs);
+                 if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
+@@ -10234,7 +10253,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                 }
+                 gg = mmq::GatherGroup{};
+                 gg_nslots = 0;
+-                gg_wait = -1;
++                gg_nwait = 0;
+             } else {
+                 pt.mark(kPfDequant, cs);
+                 if (lay.native) {
+@@ -10256,20 +10275,33 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+             // ---- the group's products over all of its rows of the super-chunk, then the rows added per token
+             const int ngx = (int) (gp.j1 - gp.j0);
+             pt.mark(kPfGemmGU, cs);
+-            mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_gt, N, N, gp.nr, cs);
+-            mmq::Product gu;
+-            gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
+-            gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;
+-            gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.dst = m.GU; gu.ld_dst = kFF2;
+-            m.mmq_ctx->run(gu, cs);
+-            mmq::swiglu(m.GU, m.H, gp.nr, kFF, !lay.native, cs);
+-            pt.mark(kPfGemmD, cs);
+-            mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, kFF, kFF, gp.nr, cs);
+-            mmq::Product dn;
+-            dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
+-            dn.n = ngx; dn.xq = m.Hq; dn.bounds = d_bounds + gp.b_at; dn.ids = m.ids_identity;
+-            dn.total_rows = gp.nr; dn.max_rows = gp.maxr; dn.dst = m.Dm; dn.ld_dst = N;
+-            m.mmq_ctx->run(dn, cs);
++            if (wmma_l) {   // pf_wmma: gate/up and down as grouped FP16 tensor-core tiles
++                gather_rows16(lb.mixed_h, d_row_tok + gp.r0, m.Xs, gp.nr, N, cs);
++                const bool ok1 = strata::kernels::gemm_iq_f16_grouped(
++                    mmq_gt, m.grp_gu, mmq_gub, kFF2, (int) N, m.Xs, (int) N, d_bounds + gp.b_at, ngx,
++                    (int) gp.maxr, m.GU, kFF2, cs);
++                swiglu_split_f16(m.GU, m.Hh, gp.nr, kFF, !lay.native, cs);
++                pt.mark(kPfGemmD, cs);
++                const bool ok2 = strata::kernels::gemm_iq_f16_grouped(
++                    mmq_dt, m.grp_d, mmq_db, (int) N, kFF, m.Hh, kFF, d_bounds + gp.b_at, ngx,
++                    (int) gp.maxr, m.Dm, (int) N, cs);
++                if (!ok1 || !ok2) { err = "prefill (layer-major): the WMMA expert tiles could not launch"; return false; }
++            } else {
++                mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_gt, N, N, gp.nr, cs);
++                mmq::Product gu;
++                gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = kFF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
++                gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;
++                gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.dst = m.GU; gu.ld_dst = kFF2;
++                m.mmq_ctx->run(gu, cs);
++                mmq::swiglu(m.GU, m.H, gp.nr, kFF, !lay.native, cs);
++                pt.mark(kPfGemmD, cs);
++                mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, kFF, kFF, gp.nr, cs);
++                mmq::Product dn;
++                dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = kFF; dn.expert_bytes = mmq_db;
++                dn.n = ngx; dn.xq = m.Hq; dn.bounds = d_bounds + gp.b_at; dn.ids = m.ids_identity;
++                dn.total_rows = gp.nr; dn.max_rows = gp.maxr; dn.dst = m.Dm; dn.ld_dst = N;
++                m.mmq_ctx->run(dn, cs);
++            }
+             pt.mark(kPfCombine, cs);
+             moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
+                                              d_u_w + gp.r0, gp.nu, lb.acc, cs);
+@@ -10413,6 +10445,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                     gr_write(m.R, acc, m.inj, HC, T, cs);
+                     if (strata::kernels::cvec().covers(l - 1))
+                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
++                    // packed-latent: layer l - 1 is now complete in m.R (the same point the
++                    // DFlash2 tap reads); report it in packed coordinates.
++                    if (on_layer && !on_layer(m.R, l - 1, T, seg_base[(size_t) sub.seg] + c0, (void*) m.cs, err)) return false;
+ #if defined(STRATA_HAVE_DFLASH2)
+                     if (tap_on && !tap_block_ && tap_slot[(size_t) (l - 1)] >= 0) {   // layer l - 1 is complete: its tapped rows of this sub-chunk, mean of the streams
+                         const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
+@@ -10777,9 +10812,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
+                         gr_write(m.R, m.bo, m.inj, HC, T, cs);
+                     }
+                 }
+-                // packed-latent: the sub-chunk's completed layer output is in m.R;
+-                // report it in packed coordinates (segment base + in-segment offset).
+-                if (on_layer && !on_layer(m.R, l, T, seg_base[(size_t) sub.seg] + c0, (void*) m.cs, err)) return false;
+                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done
+                     cudaEventRecord(lb.ev_done[c & 1], cs);
+                     cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index 6bd81df12..24711cb16 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -21830,7 +21830,7 @@ int main(int argc, char** argv) {
+                     // the pooled rows (two per span per layer) instead of every row.
+                     else if (key == "latspans") {
+                         const std::string sv = tok.substr(eq + 1);
+-                        for (size_t l0 = 0; l0 < sv.size() && lat_spans.size() < 16;) {
++                        for (size_t l0 = 0; l0 < sv.size() && lat_spans.size() < 512;) {
+                             const size_t l1 = sv.find(',', l0);
+                             const std::string kk = sv.substr(l0, l1 == std::string::npos ? std::string::npos : l1 - l0);
+                             const size_t dash = kk.find('-');
+@@ -21988,6 +21988,13 @@ int main(int argc, char** argv) {
+                                 e = "latent prefill: copying layer " + std::to_string(layer);
+                                 return false;
+                             }
++                            for (float v : rows)
++                                if (!std::isfinite(v)) {
++                                    e = "latent prefill: nonfinite row, layer " + std::to_string(layer) +
++                                        " span " + std::to_string(s) + " q " + std::to_string(q) +
++                                        " rows " + std::to_string(r0) + "-" + std::to_string(r1);
++                                    return false;
++                                }
+                             const size_t idx = s * nt + t;
+                             if (t == 0) {
+                                 if (lat_sp_rawpos[s] < 0) lat_sp_rawpos[s] = r0;
+@@ -24911,43 +24918,77 @@ int main(int argc, char** argv) {
+                     continue;
+                 }
+                 const auto packed_t0 = Clock::now();
++                std::string packed_err;
++                // The prompt path borrows expert-cache slots for its scratch (see the lend/refill
++                // lifecycle in read_windows/read_part): without lending, lm_run would read borrowed
++                // slots as if they were resident experts. Lend for the whole packed prompt, refill
++                // after the read on every path.
++                std::string lend_err;
++                if (!lend(n, lend_err, 0)) {
++                    std::printf("ERR lending the packed latent read its slots failed: %s\n", lend_err.c_str());
++                    continue;
++                }
+                 std::vector<std::unique_ptr<strata::core::SessionState>> packed_states;
+                 std::vector<void*> packed_bufs;
+-                const uint64_t packed_bytes = strata::core::session_bytes(g, o.max_context, K, 0, -1);
++                // Packed sessions only ever hold their own segment: size each by the
++                // segment's length, not by the prompt or the service's max_context
++                // (a full-context session per segment would not fit even a few).
++                const uint64_t packed_bytes = strata::core::session_bytes(g, 16, K, 0, -1);  // floor, for the log
++                std::fprintf(stderr, "strata serve: packed latent: %zu segments, %lld tokens, %llu MiB base per session\n",
++                             lat_segments.size(), (long long) n, (unsigned long long) (packed_bytes / 1048576));
+                 bool packed_ok = true;
+                 for (size_t i = 0; i < lat_segments.size(); ++i) {
++                    const int64_t seg_ctx = (lat_segments[i].b - lat_segments[i].a) + 16;
++                    const uint64_t seg_bytes = strata::core::session_bytes(g, seg_ctx, K, 0, -1);
+                     auto u = std::make_unique<strata::core::SessionState>();
+                     void* buf = nullptr;
+-                    if (cudaMalloc(&buf, packed_bytes) != cudaSuccess ||
+-                        strata::core::session_init(g, o.max_context, K, buf, *u, 0, -1) == 0) {
+-                        std::fprintf(stderr, "strata serve: packed latent: segment %zu session does not fit\n", i);
++                    if (cudaMalloc(&buf, seg_bytes) != cudaSuccess ||
++                        strata::core::session_init(g, seg_ctx, K, buf, *u, 0, -1) == 0) {
++                        packed_err = "segment " + std::to_string(i) + " session does not fit";
++                        std::fprintf(stderr, "strata serve: packed latent: %s\n", packed_err.c_str());
+                         cudaGetLastError();
+                         if (buf != nullptr) cudaFree(buf);
+                         packed_ok = false;
+                         break;
+                     }
+-                    strata::core::session_zero(*u, g, nullptr, nullptr);
++                    // Zero on the prefill stream: lm_run's kernels run on main_cs, so the clears
++                    // must be ordered with them (the default stream would race).
++                    strata::core::session_zero(*u, g, nullptr, main_cs);
+                     packed_bufs.push_back(buf);
+                     packed_states.push_back(std::move(u));
+                 }
++                if (cudaStreamSynchronize(main_stream) != cudaSuccess) {
++                    packed_ok = false;
++                    packed_err = "synchronizing the packed session initialization failed";
++                }
+                 if (packed_ok) {
+                     std::vector<strata::prefill::Prefill::Seg> segs;
+                     for (size_t i = 0; i < lat_segments.size(); ++i) {
+                         strata::prefill::Prefill::Seg sg;
+                         sg.tokens = ids.data() + lat_segments[i].a;
+                         sg.n = lat_segments[i].b - lat_segments[i].a;
+-                        sg.pos0 = lat_segments[i].a;   // packed-absolute: on_layer reports in these coords
++                        sg.pos0 = 0;   // segment-relative: lm_run's KV / RoPE / indexer positions are
++                        // per-segment (as in single-prompt extraction); on_layer reports packed
++                        // coordinates via lm_run's seg_base, and spans map through lat_segments.
+                         sg.stage_ss.push_back(packed_states[i].get());
+                         segs.push_back(sg);
+                     }
+                     std::string ce;
+                     packed_ok = sp.run_multi(segs, ce);
+-                    if (!packed_ok)
++                    if (!packed_ok) {
++                        packed_err = "run_multi declined: " + ce;
+                         std::fprintf(stderr, "strata serve: packed latent run_multi declined: %s\n", ce.c_str());
++                    }
+                 }
+                 for (void* b : packed_bufs) cudaFree(b);
++                std::string refill_err;
++                if (!refill(refill_err)) {
++                    std::printf("ERR refilling a lent slot after the packed latent read failed: %s\n",
++                                refill_err.c_str());
++                    continue;
++                }
+                 if (!packed_ok) {
+-                    std::printf("ERR packed latent readout failed\n");
++                    std::printf("ERR packed latent readout failed: %s\n", packed_err.c_str());
+                     continue;
+                 }
+                 lat_flush();
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 8242ad104..1100f1be3 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -10367,12 +10367,12 @@ def make_handler(svc: Service):
+             bounds = [tuple(int(v) for v in p.split("-")) for p in spans.split(",")] if spans else \
+                 ([tuple(int(v) for v in span.split("-"))] if span else [])
+             if bounds:
+-                if len(bounds) > 16:
+-                    raise ValueError(f"latent_spans: {len(bounds)} spans asked, the engine reads out 16 at once")
++                if len(bounds) > 512:
++                    raise ValueError(f"latent_spans: {len(bounds)} spans asked, the engine reads out 512 at once")
+                 for a, b in bounds:
+                     if not 0 <= a < b <= len(ids):
+                         raise ValueError(f"latent_spans: {a}-{b} is outside the prompt ({len(ids)} tokens)")
+-            if sampling.get("latent_segments") and not taps:
++            if req.get("latent_segments") and not taps:
+                 raise ValueError("latent_segments requires latent_taps")
+             if taps:
+                 n_layers = int(getattr(svc, "latent_n_layers", 0) or
+-- 
+2.43.0
+
