@@ -1,0 +1,38 @@
+From 7c2c230a17b87b78c4017f6f6b80babf22824108 Mon Sep 17 00:00:00 2001
+From: xfh <xfh@e5-server>
+Date: Mon, 21 Dec 2026 19:31:49 +0800
+Subject: [PATCH] fix(latent): run prepare() for audio-only requests so
+ embeddings expand
+
+_latent called svc.prepare() only when images were present, so
+audio-only latent requests went through encode_prompt() and rendered
+the audio as a bare slot placeholder: prompt_tokens never grew with
+the audio, every span was bit-identical across different clips, and
+only the final token saw a ~1% perturbation. prepare() encodes the
+audio, expands it into pad tokens, and attaches embeddings to
+svc.embeddings, which the latent run already consumes.
+
+Session: 01a2933e-c7bc-717d-a7d2-0ede2e23a3a5
+---
+ terminal/serve/server.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index bdb4b629b..7daa005c2 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -10361,7 +10361,10 @@ def make_handler(svc: Service):
+                 raise ValueError('latent_pool must be e.g. "last,mean"')
+             svc.load()
+             if messages is not None:
+-                if images_of(messages):
++                if images_of(messages) or audios_of(messages):
++                    # prepare() encodes media and expands audio into pad tokens with
++                    # embeddings attached; encode_prompt() only renders the slot
++                    # placeholder, leaving latent readouts audio-blind.
+                     ids, _thinking, _room = svc.prepare(messages, tools, kw, max_new=1, req=req, cancel=None)
+                 else:
+                     ids = svc.encode_prompt(messages, tools, kw)
+-- 
+2.43.0
+
